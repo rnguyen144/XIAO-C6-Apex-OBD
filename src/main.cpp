@@ -3,7 +3,7 @@
 //
 // It knows nothing about what the values mean. The app sends the list of questions ("P..."), the
 // board keeps it and asks them by itself from the next power-up on. Lines out:
-//   O,age_us,tx,request,answer          all hex; age = how long ago the answer began; empty = no answer
+//   O,age_us,tx,request,answer,took     all hex; age = how long ago the answer began; empty = no answer; took: 0.1 ms, decimal
 //   # car fw= state= bus= rate= cfg= err= ecu=     once a second
 // It only ever reads: any request that could change something in the car is refused.
 // =============================================================================
@@ -17,10 +17,11 @@
 struct Item {
   Addr tx, rx;               // tx.id 0 = the engine computer
   char txt[9];               // the address as the app wrote it
-  uint8_t req[7], n;
+  uint8_t req[IsoTp::MAX_REQ], n;
   uint32_t ms;
   uint32_t due;
-  uint8_t fails;
+  uint8_t fails, noes;       // unanswered and refused in a row
+  bool ok;                   // has been answered since the car was found
 };
 static const int MAX_ITEMS = 80;
 static const char DEFAULT_LIST[] = "0,0,010C0D11,0;0,0,01050F,2000";      // until the app sends its own
@@ -38,6 +39,12 @@ static Addr ecuTx, ecuRx;    // the engine computer
 static uint32_t rate = 0;    // bus speed
 static uint32_t answers = 0, errors = 0, statMs = 0, okMs = 0, waitMs = 0, upMs = 0;
 static uint8_t silent = 0, searches = 0;
+
+// Questions under way: one per computer, different computers at the same time.
+struct Slot { IsoTp::Talk talk; Item it; int idx; uint32_t key; };      // idx -1: a single question from the app
+static const int SLOTS = 5;
+static Slot slots[SLOTS];
+static void hangUp() { for (Slot& s : slots) s.talk.drop(); }
 
 // ---------------------------------------------------------------- the list
 static uint32_t fnv(const char* s) { uint32_t h = 0x811C9DC5; while (*s) h = (h ^ (uint8_t)*s++) * 0x01000193; return h; }
@@ -67,7 +74,8 @@ static bool parseItem(char* s, Item& it) {
   if (it.tx.id && (!it.rx.id || it.tx.ext != it.rx.ext || (it.tx.ea < 0) != (it.rx.ea < 0))) return false;
   strlcpy(it.txt, f[0], sizeof(it.txt));
   const size_t h = strlen(f[2]);
-  if (h < 2 || h > (it.tx.ea < 0 ? 14u : 12u) || (h & 1)) return false;
+  const bool all = it.tx.ext ? it.tx.id == 0x18DB33F1 : it.tx.id == 0x7DF;        // asked of everyone: one frame at most
+  if (h < 2 || h > (all ? 14u : 2u * IsoTp::MAX_REQ) || (h & 1)) return false;
   it.n = h / 2;
   for (size_t i = 0; i < it.n; i++) {
     if (!isxdigit((uint8_t)f[2][2 * i]) || !isxdigit((uint8_t)f[2][2 * i + 1])) return false;
@@ -77,7 +85,8 @@ static bool parseItem(char* s, Item& it) {
   if (!readsOnly(it.req[0])) return false;
   it.ms = k > 3 ? min(strtoul(f[3], nullptr, 10), 600000UL) : 0;
   it.due = millis();
-  it.fails = 0;
+  it.fails = it.noes = 0;
+  it.ok = false;
   return true;
 }
 static void loadList(const char* text) {
@@ -85,6 +94,7 @@ static void loadList(const char* text) {
   strlcpy(b, text, sizeof(b));
   cfgSum = fnv(text);
   nItems = 0;
+  for (Slot& s : slots) if (s.talk.busy() && s.idx >= 0) s.idx = MAX_ITEMS;        // its answer is still passed on
   for (char *save, *p = strtok_r(b, ";", &save); p && nItems < MAX_ITEMS; p = strtok_r(nullptr, ";", &save)) {
     Item it;
     if (parseItem(p, it)) items[nItems++] = it;
@@ -96,19 +106,19 @@ static void statusLine() {
   static char l[200];
   const uint32_t now = millis(), dt = max(1UL, (unsigned long)(now - statMs));
   const char* s = state == LIVE ? "ok" : state == SEARCH ? "search" : "wait";
-  int n = snprintf(l, sizeof(l), "# car fw=" OBD_FW " state=%s bus=%lu/%d rate=%lu items=%d cfg=%08lx err=%lu ecu=%lX\n", s, (unsigned long)(rate / 1000), state == LIVE && ecuTx.ext ? 29 : 11,
-                   (unsigned long)((answers * 1000 + dt / 2) / dt), nItems, (unsigned long)cfgSum, (unsigned long)errors, (unsigned long)(state == LIVE ? ecuRx.id : 0));
+  int n = snprintf(l, sizeof(l), "# car fw=" OBD_FW " state=%s bus=%lu/%d rate=%lu items=%d cfg=%08lx err=%lu ecu=%lX long=%d\n", s, (unsigned long)(rate / 1000), state == LIVE && ecuTx.ext ? 29 : 11,
+                   (unsigned long)((answers * 1000 + dt / 2) / dt), nItems, (unsigned long)cfgSum, (unsigned long)errors, (unsigned long)(state == LIVE ? ecuRx.id : 0), (int)IsoTp::MAX_REQ);
   Link::send(l, n);
   statMs = now;
   answers = errors = 0;
 }
-static void answerLine(const Item& it, const uint8_t* b, int n, uint32_t at) {
+static void answerLine(const Item& it, const uint8_t* b, int n, uint32_t at, uint32_t tookUs) {
   static char l[1200];
   int k = snprintf(l, sizeof(l), "O,%lu,%s,", (unsigned long)(n > 0 ? micros() - at : 0), it.txt);
   for (int i = 0; i < it.n; i++) k += snprintf(l + k, sizeof(l) - k, "%02X", it.req[i]);
   l[k++] = ',';
-  for (int i = 0; i < n && k < (int)sizeof(l) - 4; i++) { l[k++] = "0123456789ABCDEF"[b[i] >> 4]; l[k++] = "0123456789ABCDEF"[b[i] & 15]; }
-  l[k++] = '\n';
+  for (int i = 0; i < n && k < (int)sizeof(l) - 16; i++) { l[k++] = "0123456789ABCDEF"[b[i] >> 4]; l[k++] = "0123456789ABCDEF"[b[i] & 15]; }
+  k += snprintf(l + k, sizeof(l) - k, ",%lu\n", (unsigned long)(tookUs / 100));
   Link::send(l, k);
 }
 
@@ -132,6 +142,28 @@ static void onLine(char* s) {
 // ---------------------------------------------------------------- finding the car
 static const uint8_t REQ_0100[2] = {0x01, 0x00};
 
+// A list with nothing but questions in BMW's way: find the car with those. At least one BMW (a 2016 328i GT) stopped
+// answering them after a standard question, until the ignition had been off.
+static bool makersOnly() {
+  for (int i = 0; i < nItems; i++) if (items[i].tx.ea < 0) return false;
+  return nItems > 0;
+}
+static bool findByList() {
+  uint8_t b[IsoTp::MAX_ANS];
+  uint32_t at;
+  int asked[3], k = 0;
+  for (int i = 0; i < nItems && k < 3; i++) {
+    bool again = false;
+    for (int j = 0; j < k; j++) again |= items[asked[j]].rx.id == items[i].rx.id;
+    if (again) continue;
+    asked[k++] = i;
+    if (IsoTp::ask(items[i].tx, items[i].rx, items[i].req, items[i].n, b, sizeof(b), at) <= 0) continue;
+    ecuTx = Addr(); ecuRx = Addr();
+    ecuTx.id = 0x7E0; ecuRx.id = 0x7E8;
+    return true;
+  }
+  return false;
+}
 static bool findEngine() {
   uint8_t b[64];
   uint32_t at;
@@ -178,38 +210,100 @@ static void lookForCar() {
   if (state == SEARCH) {
     if (searches && millis() - waitMs < 1500) return;
     waitMs = millis();
-    if (findEngine()) {
+    // the standard question only when BMW's own brought nothing for some seconds
+    const bool own = makersOnly();
+    if (own ? findByList() || (searches == 3 && findEngine()) : findEngine()) {
       state = LIVE;
       okMs = millis();
-      for (int i = 0; i < nItems; i++) { items[i].due = millis(); items[i].fails = 0; }
+      for (int i = 0; i < nItems; i++) { items[i].due = millis(); items[i].fails = items[i].noes = 0; items[i].ok = false; }
       statusLine();
     } else if (++searches >= 4) { CanBus::stop(); state = WAIT; }
   }
 }
 
 // ---------------------------------------------------------------- asking
-static int runItem(Item& it, bool single) {
-  static uint8_t b[512];
-  uint32_t at = 0;
-  const Addr tx = it.tx.id ? it.tx : ecuTx, rx = it.tx.id ? it.rx : ecuRx;
-  const int n = IsoTp::ask(tx, rx, it.req, it.n, b, sizeof(b), at);
-  const uint32_t now = millis();
-  if (n > 0 && b[0] != 0x7F) {
+// Who answers: questions to the same computer must wait for each other. Only BMW's computers, each behind its own address
+// byte, are asked side by side; everything else goes one after the other, as older cars expect it.
+static uint32_t keyOf(const Item& it) { return it.tx.id && it.tx.ea >= 0 ? it.rx.id : 1; }
+static bool taken(uint32_t key) { for (const Slot& s : slots) if (s.talk.busy() && s.key == key) return true; return false; }
+
+// A question is over: pass the answer on, and decide when it is asked again.
+static void finish(Slot& s) {
+  const int n = s.talk.result();
+  const uint8_t* b = s.talk.data();
+  const uint32_t at = s.talk.at(), took = s.talk.tookUs(), now = millis();
+  const bool single = s.idx < 0, no = n > 0 && b[0] == 0x7F;
+  Item& it = !single && s.idx < nItems ? items[s.idx] : s.it;          // s.it: the list was changed meanwhile
+  if (n > 0) okMs = now;                                 // a refusal is an answer too: the car is awake
+  if (n > 0 && !no) {
     answers++;
-    okMs = now;
-    it.fails = 0;
-    answerLine(it, b, n, at);
-    return n;
+    it.fails = it.noes = 0;
+    it.ok = true;
+    answerLine(s.it, b, n, at, took);
+    return;
   }
   errors++;
-  if (n > 0) okMs = now;                                 // a refusal is an answer: the car is awake
-  if (single) { answerLine(it, b, max(n, 0), at); return n; }
-  // Refused, or silent several times: say so, and ask only now and then.
-  const bool busy = n >= 3 && (b[2] == 0x21 || b[2] == 0x22);
+  if (single) { answerLine(s.it, b, max(n, 0), at, took); return; }
+  if (no && !(n >= 3 && (b[2] == 0x21 || b[2] == 0x22))) {             // refused, and not just "busy"
+    // one that has worked gets a second try: this may be the late answer to another question
+    if (it.ok && !it.noes++) return;
+    answerLine(s.it, b, n, at, took);
+    it.due = now + 20000;
+    return;
+  }
+  // Silent several times: say so and ask only now and then. One that has worked comes back soon: cars have short breaks.
   if (it.fails < 255) it.fails++;
-  if ((n > 0 && !busy) || it.fails == 3) answerLine(it, b, max(n, 0), at);
-  if ((n > 0 && !busy) || it.fails >= 3) it.due = now + 20000;
-  return n;
+  if (it.fails < 3) return;
+  const bool soon = it.ok && it.fails < 15;
+  if (it.fails == 3 || soon) answerLine(s.it, b, max(n, 0), at, took);
+  it.due = now + (soon ? 1000 : 20000);
+}
+static bool begin(const Item& it, int idx) {
+  for (Slot& s : slots) {
+    if (s.talk.busy()) continue;
+    s.it = it; s.idx = idx; s.key = keyOf(it);
+    const Addr tx = it.tx.id ? it.tx : ecuTx, rx = it.tx.id ? it.rx : ecuRx;
+    s.talk.start(tx, rx, it.req, it.n);
+    if (!s.talk.busy()) finish(s);                       // could not even be sent
+    return true;
+  }
+  return false;
+}
+// Ask every computer that is free its most overdue question.
+static void askNext() {
+  for (int i = 0; i < nAsks;) {
+    if (taken(keyOf(asks[i]))) { i++; continue; }
+    const Item q = asks[i];
+    memmove(asks + i, asks + i + 1, sizeof(Item) * (--nAsks - i));
+    if (!begin(q, -1)) return;
+  }
+  for (int k = 0; k < SLOTS; k++) {
+    const uint32_t now = millis();
+    int next = -1;
+    for (int i = 0; i < nItems; i++)
+      if ((int32_t)(now - items[i].due) >= 0 && (next < 0 || (int32_t)(items[i].due - items[next].due) < 0) && !taken(keyOf(items[i]))) next = i;
+    if (next < 0) return;
+    items[next].due = now + items[next].ms;
+    if (!begin(items[next], next)) return;
+  }
+}
+static void listen() {
+  CanFrame f;
+  bool any = false;
+  for (const Slot& s : slots) any |= s.talk.busy();
+  if (!any) { delay(1); return; }
+  // wait for the first frame, then take what else is there
+  for (uint32_t w = 1; CanBus::receive(f, w); w = 0)
+    for (Slot& s : slots) {
+      if (!s.talk.busy() || !s.talk.feed(f)) continue;
+      if (!s.talk.busy()) finish(s);
+      break;
+    }
+  for (Slot& s : slots) {
+    if (!s.talk.busy()) continue;
+    s.talk.step();
+    if (!s.talk.busy()) finish(s);
+  }
 }
 
 void setup() {
@@ -234,25 +328,16 @@ void loop() {
   if (now - statMs >= 1000) statusLine();
   // Nobody listens for a minute: leave the car alone, so that its computers can go to sleep.
   if (now - upMs > 60000) {
-    if (state != WAIT) { CanBus::stop(); state = WAIT; }
+    if (state != WAIT) { hangUp(); CanBus::stop(); state = WAIT; }
     delay(20);
     return;
   }
   if (state != LIVE) { lookForCar(); delay(1); return; }
 
-  if (nAsks) {
-    Item q = asks[0];
-    memmove(asks, asks + 1, sizeof(Item) * --nAsks);
-    runItem(q, true);
-  }
-  Item* next = nullptr;
-  for (int i = 0; i < nItems; i++)
-    if ((int32_t)(now - items[i].due) >= 0 && (!next || (int32_t)(items[i].due - next->due) < 0)) next = &items[i];
-  if (next) {
-    next->due = now + next->ms;
-    runItem(*next, false);
-  } else delay(1);
+  askNext();
+  listen();
   if (millis() - okMs > 5000) {                          // ignition off, or unplugged
+    hangUp();
     CanBus::stop();
     state = WAIT;
     statusLine();

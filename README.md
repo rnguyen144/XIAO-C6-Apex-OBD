@@ -13,8 +13,8 @@ The board doesn't know what the values mean. The app sends it a list of question
 from the next power-up on, as fast as the car answers. Until it has been given a list it reads rpm, speed, throttle, coolant and intake air.
 
 1. Listen without sending at 500 and 250 kbit/s. Only if the bus shows no sign of life at all does it try a question anyway: newer cars keep the port quiet until asked.
-2. Find the engine computer (`0100`, 11-bit and 29-bit addresses).
-3. Ask, most overdue question first. What the car refuses or doesn't answer three times is tried again only every 20 s.
+2. Find the engine computer (`0100`, 11-bit and 29-bit addresses). With a list of nothing but BMW's own questions it tries those first: a 2016 328i GT stopped answering them after a standard question.
+3. Ask, most overdue question first. BMW's computers are asked side by side, one question each at a time; with every other car it is one question after the other. An answer that comes too late is not taken for the next question's. What the car refuses or doesn't answer three times is tried again only every 20 s, or every second if it has worked before.
 4. No answer for 5 s: ignition off, back to 1. No phone network and no USB for a minute: it goes silent, so that the car can sleep.
 
 **It only reads.** Services 01, 02, 03, 07, 09, 0A, 1A, 21 and 22 are allowed. Clearing codes, starting diagnostic sessions, writing and
@@ -46,17 +46,18 @@ To the board, over USB or as UDP packets on port 4210 from 192.168.77.1:
 
 | | |
 |---|---|
-| `P<checksum>;tx,rx,request,ms;...` | The list. Addresses and request in hex, `0` = the engine computer; 3 digits = 11-bit, 8 = 29-bit, 5 = 11-bit plus the byte that starts every frame, as BMW does it (`6F112` asks computer 12, `612F1` is its answer; the request is 6 bytes at most then); ms = pause between two times, 0 = as often as possible. The checksum is FNV-1a (32 bit) of everything after the first `;` |
+| `P<checksum>;tx,rx,request,ms;...` | The list. Addresses and request in hex, `0` = the engine computer; 3 digits = 11-bit, 8 = 29-bit, 5 = 11-bit plus the byte that starts every frame, as BMW does it (`6F112` asks computer 12, `612F1` is its answer); ms = pause between two times, 0 = as often as possible. A request has up to 24 bytes, sent in several frames when it is longer than 7 (BMW: 6); to everyone at once (`7DF`) 7 at most. The checksum is FNV-1a (32 bit) of everything after the first `;` |
 | `Qtx,rx,request` | Ask once |
 | `h` | Status now |
 
 From the board:
 
-    O,age_us,tx,request,answer
-    # car fw=obd-1.1.0 state=ok bus=500/11 rate=46 items=6 cfg=ccbc1640 err=0 ecu=7E8
+    O,age_us,tx,request,answer,took
+    # car fw=obd-1.2.0 state=ok bus=500/11 rate=46 items=6 cfg=ccbc1640 err=0 ecu=7E8 long=24
 
 `answer` is what the car said, starting with the service byte (`410C...`, or `7F...` for a refusal), empty when it said nothing.
+`took` is the time from question to the end of the answer in tenths of a millisecond (from 1.2 on), `long` the longest request in bytes.
 `rate` is answers per second, `cfg` the checksum of the list in use. A mode 01 request can hold up to six PIDs, which is the quickest way to read many.
 
-**Checked:** everything above the CAN chip, on the board, with the `sim` build; the BMW addressing of 1.1.0 only with that code run on a PC. The CAN driver is the one from XIAO-C6-OBD2.
-**Not yet checked:** joining the GPS board's network, and a real car.
+**Checked:** 1.1.0 in a 2016 BMW 328i GT and a BMW Z4, over the GPS board's network. 1.2.0 (several computers at once, long requests) only with
+`tools/usb_test.py` and the make-believe car, that code run on a PC; the real CAN chip and a real car are still to come.

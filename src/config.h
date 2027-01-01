@@ -1,9 +1,9 @@
 #pragma once
 #include <Arduino.h>
 #ifdef APEX_SIM
-#define OBD_FW "obd-1.1.0-sim"
+#define OBD_FW "obd-1.2.0-sim"
 #else
-#define OBD_FW "obd-1.1.0"
+#define OBD_FW "obd-1.2.0"
 #endif
 // the GPS board's network (XIAO-C6-Apex, src/config.h)
 #define APEX_SSID    "Apex"
