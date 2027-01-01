@@ -4,7 +4,7 @@
 // It knows nothing about what the values mean. The app sends the list of questions ("P..."), the
 // board keeps it and asks them by itself from the next power-up on. Lines out:
 //   O,age_us,tx,request,answer,took     all hex; age = how long ago the answer began; empty = no answer; took: 0.1 ms, decimal
-//   # car fw= state= bus= rate= cfg= err= ecu=     once a second
+//   # car fw= state= bus= rate= cfg= err= ecu= id= ip=     once a second; ip: where the app can update it
 // It only ever reads: any request that could change something in the car is refused.
 // =============================================================================
 #include <Arduino.h>
@@ -13,6 +13,8 @@
 #include "config.h"
 #include "isotp.h"
 #include "link.h"
+#include "over_air.h"
+#include <WiFi.h>
 
 struct Item {
   Addr tx, rx;               // tx.id 0 = the engine computer
@@ -103,11 +105,11 @@ static void loadList(const char* text) {
 
 // ---------------------------------------------------------------- lines
 static void statusLine() {
-  static char l[200];
+  static char l[260];
   const uint32_t now = millis(), dt = max(1UL, (unsigned long)(now - statMs));
   const char* s = state == LIVE ? "ok" : state == SEARCH ? "search" : "wait";
-  int n = snprintf(l, sizeof(l), "# car fw=" OBD_FW " state=%s bus=%lu/%d rate=%lu items=%d cfg=%08lx err=%lu ecu=%lX long=%d\n", s, (unsigned long)(rate / 1000), state == LIVE && ecuTx.ext ? 29 : 11,
-                   (unsigned long)((answers * 1000 + dt / 2) / dt), nItems, (unsigned long)cfgSum, (unsigned long)errors, (unsigned long)(state == LIVE ? ecuRx.id : 0), (int)IsoTp::MAX_REQ);
+  int n = snprintf(l, sizeof(l), "# car fw=" OBD_FW " state=%s bus=%lu/%d rate=%lu items=%d cfg=%08lx err=%lu ecu=%lX long=%d id=%s ip=%s\n", s, (unsigned long)(rate / 1000), state == LIVE && ecuTx.ext ? 29 : 11,
+                   (unsigned long)((answers * 1000 + dt / 2) / dt), nItems, (unsigned long)cfgSum, (unsigned long)errors, (unsigned long)(state == LIVE ? ecuRx.id : 0), (int)IsoTp::MAX_REQ, OverAir::id(), Link::wifi() ? WiFi.localIP().toString().c_str() : "0");
   Link::send(l, n);
   statMs = now;
   answers = errors = 0;
@@ -316,12 +318,17 @@ void setup() {
   prefs.begin("apexobd", false);
   loadList(prefs.getString("list", DEFAULT_LIST).c_str());
   Link::begin();
+  // the car is left alone while an update comes in
+  OverAir::begin("Apex OBD", OBD_FW, "# car fw=obd-", [] { hangUp(); CanBus::stop(); state = WAIT; });
   statMs = upMs = millis();
 }
 
 void loop() {
   const uint32_t now = millis();
   Link::poll(onLine);
+  OverAir::poll();
+  static uint32_t alone = 0;
+  if (!Link::wifi()) alone = now; else if (now - alone > 5000) OverAir::working();
   if (Link::up()) upMs = now;
   // Lit: values are coming in. Fast blinking: linked, no car yet. A short blip: not linked.
   digitalWrite(PIN_LED, (state == LIVE && Link::wifi() ? true : Link::wifi() ? (now / 200) % 2 : now % 2000 < 60) ? LOW : HIGH);

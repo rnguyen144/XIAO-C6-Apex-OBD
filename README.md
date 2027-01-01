@@ -40,6 +40,10 @@ LED: lit = values are coming in; fast blinking = linked to the GPS board, no car
     python tools/usb_test.py COM3            # checks the sim build over USB
     pio run -t upload                        # and back
 
+The first flash of 1.3 or newer is over USB. From then on the Apex app updates it over Wi-Fi (Setup, Firmware), by way of the GPS board's
+network: `POST /update` at the address in `ip=`. A file for another kind of board is refused, and firmware that isn't on the network for 5 s
+before it restarts goes away again: the old one comes back.
+
 ## Lines
 
 To the board, over USB or as UDP packets on port 4210 from 192.168.77.1:
@@ -53,7 +57,7 @@ To the board, over USB or as UDP packets on port 4210 from 192.168.77.1:
 From the board:
 
     O,age_us,tx,request,answer,took
-    # car fw=obd-1.2.0 state=ok bus=500/11 rate=46 items=6 cfg=ccbc1640 err=0 ecu=7E8 long=24
+    # car fw=obd-1.3.0 state=ok bus=500/11 rate=46 items=6 cfg=ccbc1640 err=0 ecu=7E8 long=24 id=8A10 ip=192.168.77.11
 
 `answer` is what the car said, starting with the service byte (`410C...`, or `7F...` for a refusal), empty when it said nothing.
 `took` is the time from question to the end of the answer in tenths of a millisecond (from 1.2 on), `long` the longest request in bytes.
