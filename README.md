@@ -46,17 +46,17 @@ To the board, over USB or as UDP packets on port 4210 from 192.168.77.1:
 
 | | |
 |---|---|
-| `P<checksum>;tx,rx,request,ms;...` | The list. Addresses and request in hex, `0` = the engine computer; ms = pause between two times, 0 = as often as possible. The checksum is FNV-1a (32 bit) of everything after the first `;` |
+| `P<checksum>;tx,rx,request,ms;...` | The list. Addresses and request in hex, `0` = the engine computer; 3 digits = 11-bit, 8 = 29-bit, 5 = 11-bit plus the byte that starts every frame, as BMW does it (`6F112` asks computer 12, `612F1` is its answer; the request is 6 bytes at most then); ms = pause between two times, 0 = as often as possible. The checksum is FNV-1a (32 bit) of everything after the first `;` |
 | `Qtx,rx,request` | Ask once |
 | `h` | Status now |
 
 From the board:
 
     O,age_us,tx,request,answer
-    # car fw=obd-1.0.0 state=ok bus=500/11 rate=46 items=6 cfg=ccbc1640 err=0 ecu=7E8
+    # car fw=obd-1.1.0 state=ok bus=500/11 rate=46 items=6 cfg=ccbc1640 err=0 ecu=7E8
 
 `answer` is what the car said, starting with the service byte (`410C...`, or `7F...` for a refusal), empty when it said nothing.
 `rate` is answers per second, `cfg` the checksum of the list in use. A mode 01 request can hold up to six PIDs, which is the quickest way to read many.
 
-**Checked:** everything above the CAN chip, on the board, with the `sim` build. The CAN driver is the one from XIAO-C6-OBD2.
+**Checked:** everything above the CAN chip, on the board, with the `sim` build; the BMW addressing of 1.1.0 only with that code run on a PC. The CAN driver is the one from XIAO-C6-OBD2.
 **Not yet checked:** joining the GPS board's network, and a real car.

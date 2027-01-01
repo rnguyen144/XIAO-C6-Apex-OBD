@@ -12,6 +12,7 @@ static uint8_t msg[300];                 // an answer being sent in parts
 static size_t mLen = 0, mAt = 0;
 static uint32_t mId = 0;
 static uint8_t mSeq = 0;
+static int16_t mEa = -1;                // BMW: the byte every frame starts with
 
 static void push(uint32_t id, const uint8_t* d, uint32_t inMs) {
   Out& o = q[qt];
@@ -19,32 +20,62 @@ static void push(uint32_t id, const uint8_t* d, uint32_t inMs) {
   o.at = millis() + inMs;
   qt = (qt + 1) % 40;
 }
-static void answer(uint32_t id, const uint8_t* b, size_t n, uint32_t inMs) {
+static void answer(uint32_t id, const uint8_t* b, size_t n, uint32_t inMs, int16_t ea = -1) {
   uint8_t d[8] = {0};
-  if (n <= 7) { d[0] = n; memcpy(d + 1, b, n); push(id, d, inMs); return; }
-  memcpy(msg, b, n); mLen = n; mAt = 6; mSeq = 1; mId = id;
-  d[0] = 0x10 | (n >> 8); d[1] = n; memcpy(d + 2, b, 6);
+  const uint8_t o = ea >= 0;
+  if (o) d[0] = ea;
+  if (n <= 7u - o) { d[o] = n; memcpy(d + o + 1, b, n); push(id, d, inMs); return; }
+  memcpy(msg, b, n); mLen = n; mAt = 6 - o; mSeq = 1; mId = id; mEa = ea;
+  d[o] = 0x10 | (n >> 8); d[o + 1] = n; memcpy(d + o + 2, b, 6 - o);
   push(id, d, inMs);
 }
 // rpm goes up and down between 800 and 7000 every 12 s; the rest follows
 static float wave() { const float x = (millis() % 12000) / 6000.0f; return x < 1 ? x : 2 - x; }
 
 static void handle(const CanFrame& f) {
-  const uint8_t n = f.data[0] & 15, *r = f.data + 1;
+  const uint8_t o = f.id == 0x6F1, n = f.data[o] & 15, *r = f.data + o + 1;      // 6F1: a BMW's tester, asking computer data[0]
   const float w = wave();
   const uint16_t rpm = 800 + 6200 * w, kmh = 150 * w;
-  if ((f.data[0] >> 4) == 3) {           // "send the rest"
+  if ((f.data[o] >> 4) == 3) {
+    if (o != (mEa >= 0) || (o && mId != 0x600u + f.data[0])) return;      // said to the wrong one: nothing more comes           // "send the rest"
     while (mAt < mLen) {
-      uint8_t d[8] = {(uint8_t)(0x20 | (mSeq++ & 15))};
-      const size_t k = min((size_t)7, mLen - mAt);
-      memcpy(d + 1, msg + mAt, k); mAt += k;
+      uint8_t d[8] = {0};
+      if (o) d[0] = mEa;
+      d[o] = 0x20 | (mSeq++ & 15);
+      const size_t k = min((size_t)(7 - o), mLen - mAt);
+      memcpy(d + o + 1, msg + mAt, k); mAt += k;
       push(mId, d, 1);
     }
     return;
   }
   uint8_t b[300];
   size_t k = 0;
-  if ((f.id == 0x7DF || f.id == 0x7E0) && r[0] == 0x01) {
+  if (o) {
+    const uint32_t from = 0x600 + f.data[0];
+    if (f.data[0] != 0x12 && f.data[0] != 0x29) return;
+    const uint16_t did = r[1] << 8 | r[2], s = kmh * 100;
+    b[k++] = 0x62; b[k++] = r[1]; b[k++] = r[2];
+    if (n == 3 && r[0] == 0x22 && did == 0xDBE4 && from == 0x629) {            // wheel speeds: 11 bytes in two parts
+      for (int i = 0; i < 4; i++) { b[k++] = s >> 8; b[k++] = s; }
+      const uint8_t other[8] = {0xF2, 3, 0x62, 0xDB, 0xE4};                     // for another tester: not ours
+      push(from, other, 1);
+      answer(from, b, k, 6, 0xF1);
+    } else if (n == 3 && r[0] == 0x22 && did == 0x4408 && from == 0x612) {     // oil 92.5 degrees, after a "wait"
+      const uint8_t wait[8] = {0xF1, 3, 0x7F, 0x22, 0x78};
+      push(from, wait, 3);
+      b[k++] = 925 >> 8; b[k++] = 925 & 255;
+      answer(from, b, k, 20, 0xF1);
+    } else if (n == 3 && r[0] == 0x22 && did == 0xDC98 && from == 0x629) {     // a long one: 23 bytes
+      while (k < 23) { b[k] = k; k++; }
+      answer(from, b, k, 6, 0xF1);
+    } else if (n == 3 && r[0] == 0x22 && did == 0x4A4B && from == 0x612) {     // exactly one full frame is 6 bytes, this is 7
+      while (k < 7) { b[k] = k; k++; }
+      answer(from, b, k, 6, 0xF1);
+    } else {
+      const uint8_t no[] = {0x7F, r[0], 0x31};
+      answer(from, no, 3, 5, 0xF1);
+    }
+  } else if ((f.id == 0x7DF || f.id == 0x7E0) && r[0] == 0x01) {
     b[k++] = 0x41;
     for (int i = 1; i < n; i++) {
       const uint8_t p = r[i];

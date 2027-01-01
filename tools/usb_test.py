@@ -34,6 +34,16 @@ ages = [int(x[1]) for x in o if x[4]]; check('ages small', max(ages) < 60000, f'
 s.write(b'Q0,0,0902\nQ0,0,03\nQ0,0,04\nQ0,0,14FF00\nQ7E0,7E8,2E123400\nQ0,0,1089\n'); r = read(s, 2)
 check('VIN', any(',0902,490201415045585331' in l for l in r)); check('fault codes', any(',03,430201330420' in l for l in r))
 check('writing, clearing and sessions refused', sum('refused' in l for l in r) == 4 and not any(',04,' in l or ',2E' in l or ',1089' in l for l in r))
+M = '0,0,010C,0;6F129,629F1,22DBE4,0;6F112,612F1,224408,0;6F129,629F1,22DC98,250;6F112,612F1,224A4B,250;6F112,612F1,221234,500;6F130,630F1,22DB99,500'
+s.write(f'P{fnv(M)};{M}\n'.encode()); r = read(s, 5); o = [l.strip().split(',') for l in r if l.startswith('O,')]; of = lambda q: [x for x in o if x[3] == q]
+check('BMW: wheel speeds in two parts', len(of('22DBE4')) > 20 and all(x[2] == '6F129' and len(x[4]) == 22 and x[4].startswith('62DBE4') for x in of('22DBE4')), len(of('22DBE4')))
+check('BMW: "wait", then one frame', len(of('224408')) > 20 and all(x[4] == '624408039D' for x in of('224408')), len(of('224408')))
+check('BMW: 23 bytes in parts', len(of('22DC98')) > 5 and all(x[4] == '62DC98' + ''.join('%02X' % i for i in range(3, 23)) for x in of('22DC98')), len(of('22DC98')))
+check('BMW: 7 bytes need two frames', len(of('224A4B')) > 5 and all(x[4] == '624A4B03040506' for x in of('224A4B')), len(of('224A4B')))
+check('BMW: refusal once, silence once', [x[4] for x in of('221234')] == ['7F2231'] and [x[4] for x in of('22DB99')] == [''], of('221234') + of('22DB99'))
+check('BMW: the engine still answers the standard way', len(of('010C')) > 20, len(of('010C')))
+s.write(b'Q6F112,612,224408\nQ6F112,612F1,2E123400\nQ6F112,612F1,22123456789A\nQ6F112,612F1,22123456789ABC\nQ6F1,612F1,224408\n'); r = read(s, 1.5)
+check('BMW: wrong addresses, writing and too long refused', sum('refused' in l for l in r) == 4, [l for l in r if 'refused' in l])
 s.write(f'P00000000;{L}\nPxyz\nQ\nQ,,\nQ0,0,01zz\nP{fnv("0,0,04,0")};0,0,04,0\n'.encode()); r = read(s, 2.2); st = [l for l in r if l.startswith('# car fw')][-1]
 check('damaged list refused, a clearing item never runs', any('damaged' in l for l in r) and 'items=0' in st, st)
 s.write(f'P{fnv(L)};{L}\n'.encode()); read(s, 1)

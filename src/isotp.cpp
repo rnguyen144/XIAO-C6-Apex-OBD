@@ -13,12 +13,14 @@ static Addr listens(Addr a) {
 static bool isStandard(const CanFrame& f) { return f.ext ? (f.id & 0xFFFFFF00) == 0x18DAF100 : f.id >= 0x7E8 && f.id <= 0x7EF; }
 
 int ask(Addr tx, Addr rx, const uint8_t* req, uint8_t n, uint8_t* out, size_t max, uint32_t& at, Addr* from, uint32_t waitMs) {
-  if (!n || n > 7) return BROKEN;
+  const uint8_t o = tx.ea >= 0 ? 1 : 0;                         // where the frame's own content begins
+  if (!n || n > 7 - o) return BROKEN;
   CanBus::flushRx();
   CanFrame f;
   f.id = tx.id; f.ext = tx.ext; f.dlc = 8;
-  f.data[0] = n;
-  memcpy(f.data + 1, req, n);
+  if (o) f.data[0] = tx.ea;
+  f.data[o] = n;
+  memcpy(f.data + o + 1, req, n);
   if (!CanBus::send(f)) return NO_ACK;
 
   uint32_t t0 = millis(), wait = waitMs;
@@ -31,46 +33,51 @@ int ask(Addr tx, Addr rx, const uint8_t* req, uint8_t n, uint8_t* out, size_t ma
     CanFrame r;
     if (!CanBus::receive(r, 2)) continue;
     if (who.id ? (r.id != who.id || r.ext != who.ext) : !(isStandard(r) && r.ext == tx.ext)) continue;
-    const uint8_t pci = r.data[0] >> 4;
+    if (o && (r.dlc < 2 || r.data[0] != (uint8_t)rx.ea)) continue;
+    const uint8_t* d = r.data + o;
+    const uint8_t have = r.dlc > o ? r.dlc - o : 0;             // bytes from d on
+    const uint8_t pci = d[0] >> 4;
     if (!multi && pci == 0) {
-      const uint8_t len = r.data[0] & 15;
-      if (!len || len > 7 || len >= r.dlc + (r.dlc == 0)) continue;
-      if (r.data[1] == 0x7F && len >= 3) {
-        if (r.data[2] != req[0]) continue;                      // about someone else's question
-        if (r.data[3] == 0x78) {                                // "wait, I'm working on it"
+      const uint8_t len = d[0] & 15;
+      if (!len || len >= have) continue;
+      if (d[1] == 0x7F && len >= 3) {
+        if (d[2] != req[0]) continue;                      // about someone else's question
+        if (d[3] == 0x78) {                                // "wait, I'm working on it"
           if (++pending > 10) return TIMEOUT;
           t0 = millis(); wait = 1000;
           continue;
         }
-      } else if (r.data[1] != (uint8_t)(req[0] + 0x40)) continue;
+      } else if (d[1] != (uint8_t)(req[0] + 0x40)) continue;
       if (len > max) return BROKEN;
       at = micros();
-      memcpy(out, r.data + 1, len);
+      memcpy(out, d + 1, len);
       if (from) { from->id = r.id; from->ext = r.ext; }
       return len;
     }
     if (!multi && pci == 1 && r.dlc == 8) {
-      if (r.data[2] != (uint8_t)(req[0] + 0x40)) continue;
-      total = ((size_t)(r.data[0] & 15) << 8) | r.data[1];
-      if (total < 8 || total > max) return BROKEN;
+      if (d[2] != (uint8_t)(req[0] + 0x40)) continue;
+      total = ((size_t)(d[0] & 15) << 8) | d[1];
+      if (total < 8u - o || total > max) return BROKEN;
       at = micros();
-      memcpy(out, r.data + 2, 6);
-      got = 6; seq = 1; multi = true;
+      got = 6 - o;
+      memcpy(out, d + 2, got);
+      seq = 1; multi = true;
       who.id = r.id; who.ext = r.ext;
       if (from) *from = who;
       CanFrame fc;                                              // "send the rest, no pauses"
       const Addr to = rx.id ? tx : listens(who);
-      fc.id = to.id; fc.ext = to.ext; fc.dlc = 8; fc.data[0] = 0x30;
+      fc.id = to.id; fc.ext = to.ext; fc.dlc = 8; if (o) fc.data[0] = tx.ea;
+      fc.data[o] = 0x30;
       if (!CanBus::send(fc)) return NO_ACK;
       t0 = millis(); wait = 250;
       continue;
     }
     if (multi && pci == 2) {
-      if ((r.data[0] & 15) != (seq & 15)) return BROKEN;        // one was lost
+      if ((d[0] & 15) != (seq & 15)) return BROKEN;        // one was lost
       seq++;
-      const size_t k = min((size_t)7, total - got);
-      if (r.dlc < k + 1) return BROKEN;
-      memcpy(out + got, r.data + 1, k);
+      const size_t k = min((size_t)(7 - o), total - got);
+      if (have < k + 1) return BROKEN;
+      memcpy(out + got, d + 1, k);
       got += k;
       if (got >= total) return total;
       t0 = millis();

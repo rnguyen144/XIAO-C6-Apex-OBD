@@ -22,7 +22,7 @@ struct Item {
   uint32_t due;
   uint8_t fails;
 };
-static const int MAX_ITEMS = 48;
+static const int MAX_ITEMS = 80;
 static const char DEFAULT_LIST[] = "0,0,010C0D11,0;0,0,01050F,2000";      // until the app sends its own
 
 static Preferences prefs;
@@ -47,13 +47,16 @@ static bool readsOnly(uint8_t sid) {
   // Not here on purpose: 04 (clears codes), 10 (sessions), 11 (reset), 2E 2F 30 31 3B (writes and tests), 27 (unlock).
   return sid == 0x01 || sid == 0x02 || sid == 0x03 || sid == 0x07 || sid == 0x09 || sid == 0x0A || sid == 0x1A || sid == 0x21 || sid == 0x22;
 }
+// 3 digits: 11-bit address, 8: 29-bit, 5: 11-bit and the byte that starts every frame (BMW: 6F112 asks computer 12, 612F1 is its answer)
 static bool address(const char* s, Addr& a) {
   const size_t n = strlen(s);
-  if (n != 3 && n != 8 && strcmp(s, "0")) return false;
+  if (n != 3 && n != 5 && n != 8 && strcmp(s, "0")) return false;
   for (size_t i = 0; i < n; i++) if (!isxdigit((uint8_t)s[i])) return false;
   a.id = strtoul(s, nullptr, 16);
   a.ext = n == 8;
-  return a.id < (n == 3 ? 0x800u : 0x20000000u);
+  a.ea = -1;
+  if (n == 5) { a.ea = a.id & 0xFF; a.id >>= 8; }
+  return a.id < (n != 8 ? 0x800u : 0x20000000u);
 }
 // "tx,rx,request,ms", changed while it is read
 static bool parseItem(char* s, Item& it) {
@@ -61,10 +64,10 @@ static bool parseItem(char* s, Item& it) {
   int k = 1;
   for (char* p = s; *p && k < 4; p++) if (*p == ',') { *p = 0; f[k++] = p + 1; }
   if (k < 3 || !address(f[0], it.tx) || !address(f[1], it.rx)) return false;
-  if (it.tx.id && (!it.rx.id || it.tx.ext != it.rx.ext)) return false;
+  if (it.tx.id && (!it.rx.id || it.tx.ext != it.rx.ext || (it.tx.ea < 0) != (it.rx.ea < 0))) return false;
   strlcpy(it.txt, f[0], sizeof(it.txt));
   const size_t h = strlen(f[2]);
-  if (h < 2 || h > 14 || (h & 1)) return false;
+  if (h < 2 || h > (it.tx.ea < 0 ? 14u : 12u) || (h & 1)) return false;
   it.n = h / 2;
   for (size_t i = 0; i < it.n; i++) {
     if (!isxdigit((uint8_t)f[2][2 * i]) || !isxdigit((uint8_t)f[2][2 * i + 1])) return false;
